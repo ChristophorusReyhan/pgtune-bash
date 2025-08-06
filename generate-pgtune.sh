@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # generate_pgtune.sh
-# Auto-generate a PostgreSQL tuning file (99pgtune.conf) for various use-cases,
+# Auto-generate a PostgreSQL tuning file (99-pgtune.conf) for various use-cases,
 # using integer MB/kB values so there are no fractional-GB tokens.
 
 # Usage:
@@ -35,15 +35,43 @@ echo "Using storage type: $HD_TYPE"
 
 DB_TYPE="${DB_TYPE:-dw}"
 DB_VERSION="${DB_VERSION:-${PG_MAJOR:-13}}"
-TOTAL_MEMORY="${TOTAL_MEMORY:-$(awk '/MemTotal/ {print $2}' /proc/meminfo)}"
-MEMORY_UNIT="${MEMORY_UNIT:-KB}"
+
+# Handle memory detection and unit conversion properly
+if [[ -n "${TOTAL_MEMORY:-}" ]]; then
+    # User provided TOTAL_MEMORY, use their MEMORY_UNIT (or default to KB)
+    MEMORY_UNIT="${MEMORY_UNIT:-KB}"
+else
+    # Auto-detect from /proc/meminfo (always in KB)
+    TOTAL_MEMORY="$(awk '/MemTotal/ {print $2}' /proc/meminfo)"
+    MEMORY_UNIT="KB"  # /proc/meminfo is always in KB, ignore user's MEMORY_UNIT for auto-detection
+fi
+
 CPU_COUNT="${CPU_COUNT:-$(nproc)}"
 MAX_CONNECTIONS="${CONNECTIONS:-}"
 HD_TYPE="${HD_TYPE:-ssd}"
 
-# Convert TOTAL_MEMORY to kB
-declare -A UNIT_TO_KB=( ["KB"]=1 ["MB"]=1024 ["GB"]=$((1024*1024)) )
-TOTAL_MEM_KB=$(( TOTAL_MEMORY * UNIT_TO_KB[$MEMORY_UNIT] ))
+# Convert TOTAL_MEMORY to MB for easier calculations
+# Handle the conversion properly - /proc/meminfo gives KB, we need MB
+if [[ "$MEMORY_UNIT" == "KB" ]]; then
+    TOTAL_MEM_MB=$(( TOTAL_MEMORY / 1024 ))
+elif [[ "$MEMORY_UNIT" == "MB" ]]; then
+    TOTAL_MEM_MB=$TOTAL_MEMORY
+elif [[ "$MEMORY_UNIT" == "GB" ]]; then
+    TOTAL_MEM_MB=$(( TOTAL_MEMORY * 1024 ))
+else
+    echo "Error: Unknown memory unit $MEMORY_UNIT"
+    exit 1
+fi
+
+echo "Detected total memory: ${TOTAL_MEM_MB}MB"
+
+# Sanity check: Cap total memory at reasonable PostgreSQL limits
+# PostgreSQL shared_buffers has practical limits, and very large values can be counterproductive
+MAX_REASONABLE_MEM_MB=$((512 * 1024))  # 512GB should be more than enough for most cases
+if (( TOTAL_MEM_MB > MAX_REASONABLE_MEM_MB )); then
+    echo "Warning: Detected memory (${TOTAL_MEM_MB}MB) seems unusually large. Capping at ${MAX_REASONABLE_MEM_MB}MB for calculations."
+    TOTAL_MEM_MB=$MAX_REASONABLE_MEM_MB
+fi
 
 # default max_connections by DB_TYPE
 if [[ -z "$MAX_CONNECTIONS" ]]; then
@@ -57,65 +85,78 @@ if [[ -z "$MAX_CONNECTIONS" ]]; then
   esac
 fi
 
-# Calculate shared_buffers (all in kB until we convert for output)
+# Calculate shared_buffers (in MB)
 case "$DB_TYPE" in
   desktop)
-    SB_KB=$(( TOTAL_MEM_KB / 16 )) ;;
+    SB_MB=$(( TOTAL_MEM_MB / 16 )) ;;
   *)
-    SB_KB=$(( TOTAL_MEM_KB / 4  )) ;;
+    SB_MB=$(( TOTAL_MEM_MB / 4  )) ;;
 esac
 
+# No capping of shared_buffers - let it be calculated based on total memory
+
 # On Windows (< v10), cap SB to 512MB
-if [[ "$(uname -s)" == "MINGW"* || "$(expr "$DB_VERSION" \< 10)" -eq 1 ]]; then
-  WIN_LIMIT_KB=$(( 512 * 1024 ))
-  (( SB_KB > WIN_LIMIT_KB )) && SB_KB=$WIN_LIMIT_KB
+if [[ "$(uname -s)" == "MINGW"* || "$(echo "$DB_VERSION < 10" | bc 2>/dev/null || test "$DB_VERSION" -lt 10)" -eq 1 ]]; then
+  WIN_LIMIT_MB=512
+  if (( SB_MB > WIN_LIMIT_MB )); then
+      echo "Capping shared_buffers at ${WIN_LIMIT_MB}MB for Windows/old PostgreSQL"
+      SB_MB=$WIN_LIMIT_MB
+  fi
 fi
 
 # effective_cache_size
 case "$DB_TYPE" in
   desktop)
-    EC_KB=$(( TOTAL_MEM_KB / 4 )) ;;
+    EC_MB=$(( TOTAL_MEM_MB / 4 )) ;;
   *)
-    EC_KB=$(( TOTAL_MEM_KB * 3 / 4 )) ;;
+    EC_MB=$(( TOTAL_MEM_MB * 3 / 4 )) ;;
 esac
+
+# No capping of effective_cache_size - let it be calculated based on total memory
 
 # maintenance_work_mem
 case "$DB_TYPE" in
-  dw)      MW_KB=$(( TOTAL_MEM_KB / 8  )) ;;
-  desktop) MW_KB=$(( TOTAL_MEM_KB / 16 )) ;;
-  *)       MW_KB=$(( TOTAL_MEM_KB / 16 )) ;;
+  dw)      MW_MB=$(( TOTAL_MEM_MB / 8  )) ;;
+  desktop) MW_MB=$(( TOTAL_MEM_MB / 16 )) ;;
+  *)       MW_MB=$(( TOTAL_MEM_MB / 16 )) ;;
 esac
 # cap at 2GB
-LIMIT_KB=$(( 2 * 1024 * 1024 ))
-if (( MW_KB > LIMIT_KB )); then
+LIMIT_MB=2048
+if (( MW_MB > LIMIT_MB )); then
   if [[ "$(uname -s)" == "MINGW"* ]]; then
-    MW_KB=$(( LIMIT_KB - 1024 ))
+    MW_MB=$(( LIMIT_MB - 1 ))
   else
-    MW_KB=$LIMIT_KB
+    MW_MB=$LIMIT_MB
   fi
 fi
 
-# checkpoint sizes (kB)
-declare -A MIN_WAL_KB=( [web]=$((1024*1024)) [oltp]=$((2048*1024)) [dw]=$((4096*1024)) [desktop]=$((100*1024)) [mixed]=$((1024*1024)) )
-declare -A MAX_WAL_KB=( [web]=$((4096*1024)) [oltp]=$((8192*1024)) [dw]=$((16384*1024)) [desktop]=$((2048*1024)) [mixed]=$((4096*1024)) )
-MIN_WAL_KB=${MIN_WAL_KB[$DB_TYPE]}
-MAX_WAL_KB=${MAX_WAL_KB[$DB_TYPE]}
+# checkpoint sizes (MB)
+declare -A MIN_WAL_MB=( [web]=1024 [oltp]=2048 [dw]=4096 [desktop]=100 [mixed]=1024 )
+declare -A MAX_WAL_MB=( [web]=4096 [oltp]=8192 [dw]=16384 [desktop]=2048 [mixed]=4096 )
+MIN_WAL_MB=${MIN_WAL_MB[$DB_TYPE]}
+MAX_WAL_MB=${MAX_WAL_MB[$DB_TYPE]}
 
 # checkpoint_completion_target
 CCT=0.9
 
-# wal_buffers: 3% of shared_buffers, capped at 16MB, minimum 32kB; round up near 14MB→16MB
-WB_KB=$(( SB_KB * 3 / 100 ))
-MAX_WB_KB=$(( 16 * 1024 ))
-(( WB_KB > MAX_WB_KB )) && WB_KB=$MAX_WB_KB
-NEAR_KB=$(( 14 * 1024 ))
-(( WB_KB > NEAR_KB && WB_KB < MAX_WB_KB )) && WB_KB=$MAX_WB_KB
-(( WB_KB < 32 )) && WB_KB=32
+# wal_buffers: 3% of shared_buffers, capped at 16MB, minimum 32kB
+WB_MB=$(( SB_MB * 3 / 100 ))
+MAX_WB_MB=16
+(( WB_MB > MAX_WB_MB )) && WB_MB=$MAX_WB_MB
+NEAR_MB=14
+(( WB_MB > NEAR_MB && WB_MB < MAX_WB_MB )) && WB_MB=$MAX_WB_MB
+if (( WB_MB < 1 )); then
+    WB_KB=32  # Use kB for very small values
+    WB_UNIT="kB"
+else
+    WB_KB=""
+    WB_UNIT="MB"
+fi
 
 # default_statistics_target
 case "$DB_TYPE" in
   dw)      DST=500 ;;
-  *)        DST=100 ;;
+  *)       DST=100 ;;
 esac
 
 # random_page_cost
@@ -137,7 +178,7 @@ else
 fi
 
 # huge_pages
-HPAGE=$(( TOTAL_MEM_KB >= 33554432 ? 1 : 0 ))  # 32GB in kB
+HPAGE=$(( TOTAL_MEM_MB >= 32768 ? 1 : 0 ))  # 32GB
 HUGE_PAGES=$([[ $HPAGE -eq 1 ]] && echo "try" || echo "off")
 
 # parallel settings
@@ -152,13 +193,30 @@ if (( CPU_COUNT >= 4 )); then
   PPWPG="$WPG"
   # max_parallel_workers
   MPW=$CPU_COUNT
-  (( $(echo "$DB_VERSION < 10" | bc) == 1 )) && MPW=""
-  # max_parallel_maintenance_workers (v11+)
-  if (( $(echo "$DB_VERSION >= 11" | bc) == 1 )); then
-    PMW=$(( (CPU_COUNT + 1) / 2 ))
-    (( PMW > 4 )) && PMW=4
+  if command -v bc >/dev/null 2>&1; then
+      if (( $(echo "$DB_VERSION < 10" | bc) == 1 )); then
+          MPW=""
+      fi
   else
-    PMW=""
+      if (( DB_VERSION < 10 )); then
+          MPW=""
+      fi
+  fi
+  # max_parallel_maintenance_workers (v11+)
+  if command -v bc >/dev/null 2>&1; then
+      if (( $(echo "$DB_VERSION >= 11" | bc) == 1 )); then
+          PMW=$(( (CPU_COUNT + 1) / 2 ))
+          (( PMW > 4 )) && PMW=4
+      else
+          PMW=""
+      fi
+  else
+      if (( DB_VERSION >= 11 )); then
+          PMW=$(( (CPU_COUNT + 1) / 2 ))
+          (( PMW > 4 )) && PMW=4
+      else
+          PMW=""
+      fi
   fi
 else
   MWP=""
@@ -169,32 +227,39 @@ fi
 
 # work_mem: (total - sb) / ((max_conn + max_workers) * 3), floor, then per-DB_TYPE fraction
 PARALLEL_FOR_WM=${MWP:-1}
-BASE_WM=$(( (TOTAL_MEM_KB - SB_KB) / ( (MAX_CONNECTIONS + PARALLEL_FOR_WM) * 3 ) ))
+BASE_WM_MB=$(( (TOTAL_MEM_MB - SB_MB) / ( (MAX_CONNECTIONS + PARALLEL_FOR_WM) * 3 ) ))
 case "$DB_TYPE" in
-  dw)      WM_KB=$(( BASE_WM / 2 )) ;;
-  desktop) WM_KB=$(( BASE_WM / 6 )) ;;
-  mixed)   WM_KB=$(( BASE_WM / 2 )) ;;
-  *)       WM_KB=$BASE_WM      ;;
+  dw)      WM_MB=$(( BASE_WM_MB / 2 )) ;;
+  desktop) WM_MB=$(( BASE_WM_MB / 6 )) ;;
+  mixed)   WM_MB=$(( BASE_WM_MB / 2 )) ;;
+  *)       WM_MB=$BASE_WM_MB      ;;
 esac
-(( WM_KB < 64 )) && WM_KB=64
 
-# Write out to conf.d/99pgtune.conf if needed
-# mkdir -p conf.d
-# cat > conf.d/99pgtune.conf <<EOF
-cat > 99pgtune.conf <<EOF
+# Convert work_mem to kB if it's less than 1MB, otherwise keep in MB
+if (( WM_MB < 1 )); then
+    WM_KB=64  # minimum 64kB
+    WM_UNIT="kB"
+else
+    # No capping of work_mem - let it be calculated based on available memory
+    WM_KB=$(( WM_MB * 1024 ))
+    WM_UNIT="kB"
+fi
+
+# Write out configuration
+cat > 99-pgtune.conf <<EOF
 # Auto-generated pgtune settings for DB_TYPE=$DB_TYPE, DB_VERSION=$DB_VERSION
 max_connections = ${MAX_CONNECTIONS}
-shared_buffers = $(( SB_KB / 1024 ))MB
-effective_cache_size = $(( EC_KB / 1024 ))MB
-maintenance_work_mem = $(( MW_KB / 1024 ))MB
+shared_buffers = ${SB_MB}MB
+effective_cache_size = ${EC_MB}MB
+maintenance_work_mem = ${MW_MB}MB
 checkpoint_completion_target = ${CCT}
-min_wal_size = $(( MIN_WAL_KB / 1024 ))MB
-max_wal_size = $(( MAX_WAL_KB / 1024 ))MB
-wal_buffers = $(( WB_KB / 1024 ))MB
+min_wal_size = ${MIN_WAL_MB}MB
+max_wal_size = ${MAX_WAL_MB}MB
+$(if [[ -n "$WB_KB" ]]; then echo "wal_buffers = ${WB_KB}${WB_UNIT}"; else echo "wal_buffers = ${WB_MB}${WB_UNIT}"; fi)
 default_statistics_target = ${DST}
 random_page_cost = ${rpg}
-effective_io_concurrency = ${eio}
-work_mem = ${WM_KB}kB
+$(if [[ -n "$eio" ]]; then echo "effective_io_concurrency = ${eio}"; fi)
+work_mem = ${WM_KB}${WM_UNIT}
 huge_pages = ${HUGE_PAGES}
 $( (( MWP )) && echo "max_worker_processes = ${MWP}" )
 $( (( PPWPG )) && echo "max_parallel_workers_per_gather = ${PPWPG}" )
@@ -202,9 +267,15 @@ $( [[ -n "$MPW" ]] && echo "max_parallel_workers = ${MPW}" )
 $( [[ -n "$PMW" ]] && echo "max_parallel_maintenance_workers = ${PMW}" )
 EOF
 
-echo "Generated 99pgtune.conf for DB_TYPE=${DB_TYPE}:"
-echo "  shared_buffers = $(( SB_KB / 1024 ))MB"
-echo "  effective_cache_size = $(( EC_KB / 1024 ))MB"
-echo "  maintenance_work_mem = $(( MW_KB / 1024 ))MB"
-echo "  wal_buffers = $(( WB_KB / 1024 ))MB"
-echo "  work_mem = ${WM_KB}kB"
+echo "Generated 99-pgtune.conf for DB_TYPE=${DB_TYPE}:"
+echo "  shared_buffers = ${SB_MB}MB"
+echo "  effective_cache_size = ${EC_MB}MB"
+echo "  maintenance_work_mem = ${MW_MB}MB"
+if [[ -n "$WB_KB" ]]; then
+    echo "  wal_buffers = ${WB_KB}${WB_UNIT}"
+else
+    echo "  wal_buffers = ${WB_MB}${WB_UNIT}"
+fi
+echo "  work_mem = ${WM_KB}${WB_UNIT}"
+echo ""
+echo "Total memory used for calculations: ${TOTAL_MEM_MB}MB"
