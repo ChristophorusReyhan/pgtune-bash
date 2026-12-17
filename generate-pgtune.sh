@@ -276,6 +276,6 @@ if [[ -n "$WB_KB" ]]; then
 else
     echo "  wal_buffers = ${WB_MB}${WB_UNIT}"
 fi
-echo "  work_mem = ${WM_KB}${WB_UNIT}"
+echo "  work_mem = ${WM_KB}${WM_UNIT}"
 echo ""
 echo "Total memory used for calculations: ${TOTAL_MEM_MB}MB"
